@@ -1,0 +1,65 @@
+{
+  "beards/beard_1.png": {
+    "type": "beard",
+    "width_k": 1.2155062500000002,
+    "dx": -0.02127659574468085,
+    "dy": 0.34468085106382984,
+    "angle_deg": 0.0
+  },
+  "kokoshniks/kokoshnik_1.png": {
+    "type": "kokoshnik",
+    "width_k": 1.2762815625000001,
+    "dx": -0.015957446808510637,
+    "dy": 0.14468085106382972,
+    "angle_deg": 0.0
+  },
+  "kokoshniks/kokoshnik_2.png": {
+    "type": "kokoshnik",
+    "width_k": 1.4774554437890635,
+    "dx": -0.02127659574468085,
+    "dy": 0.12340425531914888,
+    "angle_deg": 0.0
+  },
+  "kokoshniks/kokoshnik_3.png": {
+    "type": "kokoshnik",
+    "width_k": 1.6288946267774422,
+    "dx": 0.005319148936170213,
+    "dy": -0.052127659574468146,
+    "angle_deg": 0.0
+  },
+  "kokoshniks/kokoshnik_4.png": {
+    "type": "kokoshnik",
+    "width_k": 1.5513282159785164,
+    "dx": -0.015957446808510637,
+    "dy": 0.08085106382978717,
+    "angle_deg": 0.0
+  },
+  "hats/hat_1.png": {
+    "type": "hat",
+    "width_k": 0.7462153966366274,
+    "dx": 0.30851063829787234,
+    "dy": -0.27021276595744687,
+    "angle_deg": -30.0
+  },
+  "beards/beard_2.png": {
+    "type": "beard",
+    "width_k": 1.2155062500000005,
+    "dx": -0.02127659574468085,
+    "dy": 0.6904255319148936,
+    "angle_deg": 0.0
+  },
+  "hats/hat_2.png": {
+    "type": "hat",
+    "width_k": 1.5513282159785164,
+    "dx": -0.2393617021276596,
+    "dy": 0.11276595744680845,
+    "angle_deg": -15.0
+  },
+  "hats/hat_3.png": {
+    "type": "hat",
+    "width_k": 1.6288946267774422,
+    "dx": 0.09042553191489362,
+    "dy": -0.29680851063829794,
+    "angle_deg": -9.0
+  }
+}
