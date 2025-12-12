@@ -29,6 +29,8 @@ import mediapipe as mp
 import os
 import json
 import math
+import cv2
+import math
 # Добавьте в начало скрипта
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ASSETS_DIR = os.path.join(BASE_DIR, "assets")
@@ -51,6 +53,23 @@ ATTRIBUTE_DIRS = {
     "kokoshnik": KOKOSHNIKS_DIR,
     "hat": HATS_DIR,
 }
+MODEL_3D = np.array([
+    (0.0,    0.0,    0.0),     # Nose tip
+    (0.0,   -63.6,  -12.5),    # Chin
+    (-43.3,  32.7,  -26.0),    # Left eye corner
+    (43.3,   32.7,  -26.0),    # Right eye corner
+    (-28.9, -28.9,  -24.1),    # Left mouth corner
+    (28.9,  -28.9,  -24.1),    # Right mouth corner
+], dtype=np.float64)
+
+FACE_IDXS = {
+    "nose": 1,
+    "chin": 152,
+    "left_eye": 33,
+    "right_eye": 263,
+    "mouth_left": 61,
+    "mouth_right": 291,
+}
 
 # Параметры робота
 ROBOT_WIDTH_FRACTION = 0.35  # ширина робота относительно ширины исходного изображения
@@ -67,6 +86,133 @@ SNOW_FRAME_DURATION_MS = 100  # длительность кадра в GIF
 # ==========================
 # ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
 # ==========================
+
+
+def get_head_pose_and_H_on_crop(image_rgb_full: np.ndarray, face_rect):
+    """
+    Считает позу головы и H для конкретного лица через кроп bbox.
+    Возвращает:
+      ok, H_crop, crop_rect
+    где H_crop работает в координатах кропа (0..crop_w, 0..crop_h).
+    """
+    x, y, w, h = face_rect
+    H_img, W_img, _ = image_rgb_full.shape
+
+    x0 = max(0, x)
+    y0 = max(0, y)
+    x1 = min(W_img, x + w)
+    y1 = min(H_img, y + h)
+    if x1 <= x0 or y1 <= y0:
+        return False, None, (0, 0, 0, 0)
+
+    crop = image_rgb_full[y0:y1, x0:x1].copy()
+    ok, H_crop, R, t, _ = get_head_pose_and_H(crop)  # твоя функция PnP -> H
+    return ok, H_crop, (x0, y0, x1 - x0, y1 - y0)
+
+
+def paste_attribute_3d_on_crop(base_rgba: Image.Image, attr_img: Image.Image,
+                              plane_quad, H_crop, crop_rect):
+    """
+    Варпит атрибут в координаты КРОПА, затем композитит в исходное изображение.
+    """
+    x0, y0, cw, ch = crop_rect
+    if cw <= 0 or ch <= 0:
+        return base_rgba
+
+    # целевой quad в координатах кропа
+    dst_quad = project_plane_points(H_crop, np.array(plane_quad, np.float32))  # (4,2)
+
+    # исходный quad (углы PNG)
+    src_w, src_h = attr_img.size
+    src_quad = np.array([[0, 0], [src_w, 0], [src_w, src_h], [0, src_h]], np.float32)
+
+    M = cv2.getPerspectiveTransform(src_quad, dst_quad)
+
+    # варпим в размер кропа (ch, cw)
+    rgba = np.array(attr_img)  # (h,w,4)
+    warped = cv2.warpPerspective(
+        rgba, M, (cw, ch),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_TRANSPARENT
+    )
+    warped_pil = Image.fromarray(warped, mode="RGBA")
+
+    # вставляем warped на full-image в позицию кропа
+    base_arr = np.array(base_rgba)
+    overlay = np.zeros_like(base_arr, dtype=np.uint8)
+    overlay[y0:y0 + ch, x0:x0 + cw] = np.array(warped_pil)
+
+    return Image.alpha_composite(base_rgba, Image.fromarray(overlay, "RGBA"))
+
+def paste_attribute_3d(base_img, attr_img, plane_quad, H_new):
+    """Переносит атрибут по плоской гомографии H_new."""
+    h_base, w_base = base_img.size[1], base_img.size[0]
+    src_h, src_w = attr_img.height, attr_img.width
+
+    src_quad = np.array([[0,0],[src_w,0],[src_w,src_h],[0,src_h]], np.float32)
+    dst_quad = project_plane_points(H_new, np.array(plane_quad, np.float32))
+
+    M = cv2.getPerspectiveTransform(src_quad, dst_quad)
+
+    rgba = np.array(attr_img)
+    warped = cv2.warpPerspective(rgba, M, (w_base, h_base), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_TRANSPARENT)
+    warped_pil = Image.fromarray(warped, mode="RGBA")
+
+    return Image.alpha_composite(base_img, warped_pil)
+
+def get_head_pose_and_H(image_rgb):
+    """Возвращает (success, H, R, t, image_points_2d)."""
+    h, w, _ = image_rgb.shape
+    mp_face_mesh = mp.solutions.face_mesh
+
+    with mp_face_mesh.FaceMesh(
+        static_image_mode=True,
+        max_num_faces=1,
+        refine_landmarks=True,
+        min_detection_confidence=0.5,
+        min_tracking_confidence=0.5) as fm:
+        res = fm.process(image_rgb)
+        if not res.multi_face_landmarks:
+            return False, None, None, None, None
+
+        lm = res.multi_face_landmarks[0].landmark
+        image_points_2d = np.array([
+            (lm[FACE_IDXS["nose"]].x * w, lm[FACE_IDXS["nose"]].y * h),
+            (lm[FACE_IDXS["chin"]].x * w, lm[FACE_IDXS["chin"]].y * h),
+            (lm[FACE_IDXS["left_eye"]].x * w, lm[FACE_IDXS["left_eye"]].y * h),
+            (lm[FACE_IDXS["right_eye"]].x * w, lm[FACE_IDXS["right_eye"]].y * h),
+            (lm[FACE_IDXS["mouth_left"]].x * w, lm[FACE_IDXS["mouth_left"]].y * h),
+            (lm[FACE_IDXS["mouth_right"]].x * w, lm[FACE_IDXS["mouth_right"]].y * h),
+        ], dtype=np.float64)
+
+        f = w
+        K = np.array([[f, 0, w/2],
+                      [0, f, h/2],
+                      [0, 0, 1]], dtype=np.float64)
+
+        success, rvec, tvec = cv2.solvePnP(MODEL_3D, image_points_2d, K, None)
+        if not success:
+            return False, None, None, None, None
+
+        R, _ = cv2.Rodrigues(rvec)
+        H = K @ np.column_stack([R[:,0], R[:,1], tvec.reshape(3)])
+        return True, H, R, tvec, image_points_2d
+    
+def project_plane_points(H, XY):
+    """Проецирует точки плоскости z=0 в изображение (N,2)."""
+    pts = np.hstack([XY, np.ones((len(XY),1))])
+    proj = (H @ pts.T).T
+    proj = proj[:, :2] / proj[:, 2:3]
+    return proj.astype(np.float32)
+
+
+def img_to_plane(Hinv, uv):
+    """Обратная проекция 2D -> координаты на плоскости лица."""
+    pts = np.hstack([uv, np.ones((len(uv),1))])
+    XY1 = (Hinv @ pts.T).T
+    XY = XY1[:, :2] / XY1[:, 2:3]
+    return XY.astype(np.float32)
+
 def load_attribute_params() -> dict:
     """Загружает параметры атрибутов из JSON, если он есть."""
     if not os.path.isfile(ATTR_PARAMS_JSON):
@@ -205,91 +351,23 @@ def paste_png_onto(base: Image.Image, overlay: Image.Image, position: Tuple[int,
     return result
 
 
-def add_attribute_for_face(
-    base: Image.Image,
-    face_rect: Tuple[int, int, int, int],
-    attribute_type: str,
-    face_roll_deg: float = 0.0,
-) -> Image.Image:
-    """
-    Накладывает случайный атрибут (борода / кокошник / шапка) на лицо,
-    используя матрицу трансформации вида T * R * S:
+def add_attribute_for_face_3d(base: Image.Image, image_rgb: np.ndarray, attr_key: str):
+    """Накладывает атрибут по 3D позе головы."""
+    ok, H_new, R, t, _ = get_head_pose_and_H(image_rgb)
+    if not ok:
+        print("[WARN] Face pose not detected")
+        return base
 
-      S: масштаб по ширине лица (width_k),
-      R: поворот на угол angle_deg + face_roll_deg вокруг центра атрибута,
-      T: перенос так, чтобы центр атрибута оказался в anchor + (dx * w_face, dy * h_face).
+    # Загружаем PNG и плоские координаты из JSON
+    attr_entry = ATTRIBUTE_PARAMS.get(attr_key)
+    if attr_entry is None:
+        print(f"[WARN] Нет параметров для {attr_key}")
+        return base
 
-    Параметры width_k, dx, dy, angle_deg берутся из attribute_params.json
-    для конкретного PNG-атрибута. Если их нет — используются адекватные дефолты.
-    """
-    attr_dir = ATTRIBUTE_DIRS[attribute_type]
-    attr_img, attr_key = load_random_png_with_key(attr_dir)  # картинка + ключ для JSON
+    attr_img = Image.open(os.path.join(ASSETS_DIR, attr_key)).convert("RGBA")
+    plane_quad = np.array(attr_entry["plane_quad"], np.float32)
 
-    # bbox лица
-    x, y, w, h = face_rect
-    img_w, img_h = base.size
-
-    # Параметры из JSON
-    params = ATTRIBUTE_PARAMS.get(attr_key, None)
-
-    if params is not None:
-        width_k   = float(params.get("width_k", 1.2))
-        dx        = float(params.get("dx", 0.0))
-        dy        = float(params.get("dy", 0.0))
-        angle_deg = float(params.get("angle_deg", 0.0))
-    else:
-        # Дефолты, если атрибут ещё не калиброван
-        if attribute_type == "beard":
-            width_k   = 1.15
-            dx, dy    = 0.0, 0.10
-            angle_deg = 0.0
-        else:
-            width_k   = 1.25
-            dx, dy    = 0.0, -0.20
-            angle_deg = 0.0
-
-    # --- Опорная точка (anchor) на лице ---
-    if attribute_type == "beard":
-        anchor_x = x + w / 2.0
-        anchor_y = y + h * 0.65   # ближе к подбородку
-    else:
-        anchor_x = x + w / 2.0
-        anchor_y = y - h * 0.15   # чуть над верхней границей лица
-
-    face_w = float(w)
-    face_h = float(h)
-
-    # --- S: масштаб ---
-    target_width = int(width_k * face_w)
-    aspect = attr_img.height / attr_img.width
-    target_height = int(target_width * aspect)
-    attr_scaled = attr_img.resize((target_width, target_height), Image.LANCZOS)
-
-    # --- R: поворот вокруг центра (expand=True) ---
-    # Суммарный угол = угол из калибратора + наклон головы
-    eff_roll = compute_effective_roll(face_roll_deg)
-
-    # Pillow.rotate: положительный угол — против часовой стрелки, а наш roll
-    # по знаку противоположен (из-за системы координат с y вниз),
-    # поэтому вычитаем:
-    total_angle = angle_deg - eff_roll
-
-    attr_rotated = attr_scaled.rotate(total_angle, expand=True, resample=Image.BICUBIC)
-    rot_w, rot_h = attr_rotated.size
-
-    # --- T: перенос ---
-    center_x = anchor_x + dx * face_w
-    center_y = anchor_y + dy * face_h
-
-    attr_x = int(center_x - rot_w / 2.0)
-    attr_y = int(center_y - rot_h / 2.0)
-
-    # Немного ограничим выход за пределы картинки
-    attr_x = max(-rot_w // 2, min(attr_x, img_w))
-    attr_y = max(-rot_h // 2, min(attr_y, img_h))
-
-    base = paste_png_onto(base, attr_rotated, (attr_x, attr_y))
-    return base
+    return paste_attribute_3d(base, attr_img, plane_quad, H_new)
 
 def apply_frame(base: Image.Image, frame_dir: str) -> Image.Image:
     """
@@ -491,28 +569,51 @@ def process_image(input_path: str, out_image_path: str, out_gif_path: str) -> No
     base_img = Image.open(input_path).convert("RGBA")
     base_rgb_np = np.array(base_img.convert("RGB"))
 
-    # 1. Детекция лиц (bbox + roll головы)
+    # Детектируем лица
     face_infos = detect_faces_mediapipe(base_rgb_np)
+    face_rects = [face["rect"] for face in face_infos]
 
-    # 2. Наложение атрибутов
-    for info in face_infos:
-        face_rect = info["rect"]
-        face_roll_deg = info.get("roll_deg", 0.0)
+    # 1) Накладываем атрибуты на лица
+    for face in face_infos:
+        face_rect = face["rect"]
+
+        # Выбираем случайный тип атрибута
         attr_type = random.choice(ATTRIBUTE_TYPES)
-        base_img = add_attribute_for_face(base_img, face_rect, attr_type, face_roll_deg)
+        
+        # Ищем подходящие атрибуты в JSON
+        keys = [k for k, v in ATTRIBUTE_PARAMS.items()
+                if isinstance(v, dict) and v.get("type") == attr_type and "plane_quad" in v]
+        if not keys:
+            continue
+        attr_key = random.choice(keys)
 
-    # 3. Накладываем рамку
+        # Рассчитываем позицию для атрибута
+        ok, H_crop, crop_rect = get_head_pose_and_H_on_crop(base_rgb_np, face_rect)
+        if not ok:
+            continue
+            
+        entry = ATTRIBUTE_PARAMS[attr_key]
+        attr_img = Image.open(os.path.join(ASSETS_DIR, attr_key)).convert("RGBA")
+        plane_quad = entry["plane_quad"]
+
+        # Накладываем атрибут
+        base_img = paste_attribute_3d_on_crop(base_img, attr_img, plane_quad, H_crop, crop_rect)
+
+    # 2) Накладываем рамку
     base_img = apply_frame(base_img, FRAMES_DIR)
 
-    # 4. Добавляем робота
-    face_rects = [info["rect"] for info in face_infos]
+    # 3) Добавляем стикер-робота
     base_img = add_robot_sticker(base_img, face_rects)
 
-    # 5. Сохраняем итоговое PNG
-    base_img.save(out_image_path, format="PNG")
+    # 4) Сохраняем итоговое изображение
+    os.makedirs(os.path.dirname(out_image_path), exist_ok=True)
+    base_img.save(out_image_path, "PNG")
+    print(f"[INFO] Изображение сохранено: {out_image_path}")
 
-    # 6. Создаём GIF с падающим снегом
+    # 5) Создаём GIF с падающим снегом
+    os.makedirs(os.path.dirname(out_gif_path), exist_ok=True)
     generate_snow_gif(base_img, out_gif_path)
+    print(f"[INFO] GIF с снегом сохранён: {out_gif_path}")
 
 
 def main() -> None:

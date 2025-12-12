@@ -34,6 +34,9 @@ import numpy as np
 from PIL import Image, ImageTk
 import tkinter as tk
 import mediapipe as mp
+import cv2
+import numpy as np
+from photo_edit import get_head_pose_and_H, img_to_plane
 
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -269,48 +272,38 @@ class AttributeCalibrator:
 
     # ---------- вычисление параметров (width_k, dx, dy, angle_deg) ----------
 
-    def compute_params(self):
-        # anchor — как в add_attribute_for_face
-        if self.attr_type == "beard":
-            anchor_x = self.face_x + self.face_bw / 2.0
-            anchor_y = self.face_y + self.face_bh * 0.65
-        else:
-            anchor_x = self.face_x + self.face_bw / 2.0
-            anchor_y = self.face_y - self.face_bh * 0.15
+    def compute_plane_quad(self):
+        """Возвращает plane_quad (4x2) для текущего атрибута в координатах лицевой плоскости."""
+        # получаем позу головы на calibration_face.png
+        calib_np = np.array(self.face_img.convert("RGB"))
+        ok, H_calib, R, t, _ = get_head_pose_and_H(calib_np)
+        if not ok:
+            raise RuntimeError("Не удалось оценить позу головы на калибровочном фото")
 
-        face_w = float(self.face_bw)
-        face_h = float(self.face_bh)
+        Hinv = np.linalg.inv(H_calib)
 
-        # ширина ДО поворота = self.attr_orig.width * self.scale
-        width_before_rot = self.attr_orig.width * self.scale
-        width_k = width_before_rot / face_w
+        # углы маски в координатах картинки
+        quad_img = np.array([
+            [self.attr_x, self.attr_y],
+            [self.attr_x + self.attr_img_trans.width, self.attr_y],
+            [self.attr_x + self.attr_img_trans.width, self.attr_y + self.attr_img_trans.height],
+            [self.attr_x, self.attr_y + self.attr_img_trans.height],
+        ], dtype=np.float32)
 
-        # центр атрибута в картинке
-        w = float(self.attr_img_trans.width)
-        h = float(self.attr_img_trans.height)
-        center_x = self.attr_x + w / 2.0
-        center_y = self.attr_y + h / 2.0
-
-        dx = (center_x - anchor_x) / face_w
-        dy = (center_y - anchor_y) / face_h
-
-        return width_k, dx, dy, self.angle_deg
+        # проекция в плоскость лица (z=0)
+        plane_quad = img_to_plane(Hinv, quad_img).tolist()
+        return plane_quad
 
     # ---------- сохранение / переход ----------
 
     def on_save_and_next(self, event=None):
-        width_k, dx, dy, angle_deg = self.compute_params()
-        print("== Параметры калибровки ==")
-        print(f"width_k = {width_k:.4f}, dx = {dx:.4f}, dy = {dy:.4f}, angle_deg = {angle_deg:.2f}")
-
+        plane_quad = self.compute_plane_quad()
         rel_key = os.path.relpath(self.attr_path, ASSETS_DIR).replace("\\", "/")
 
         self.params[rel_key] = {
             "type": self.attr_type,
-            "width_k": width_k,
-            "dx": dx,
-            "dy": dy,
-            "angle_deg": angle_deg,
+            "plane_quad": plane_quad,
+            "src_size": [self.attr_orig.width, self.attr_orig.height],
         }
 
         self.index += 1
